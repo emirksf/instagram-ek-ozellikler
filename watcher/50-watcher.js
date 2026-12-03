@@ -21,16 +21,8 @@
 
   // Yalnızca takipçi SAYISINI çeker — tek ucuz istek (30k'da bile güvenli).
   async function fetchCount() {
-    const uid = getCookie("ds_user_id");
-    if (!uid) return null;
-    let res;
-    try { res = await api(`https://www.instagram.com/api/v1/users/${uid}/info/`); }
-    catch (e) { return null; }
-    if (!res.ok) return null;
-    let d; try { d = await res.json(); } catch (e) { return null; }
-    const u = d.user || (d.data && d.data.user);
-    if (!u || typeof u.follower_count !== "number") return null;
-    return u.follower_count;
+    const c = await fetchMyCounts();
+    return c && typeof c.followers === "number" ? c.followers : null;
   }
 
   // Tüm takipçileri {pk: username} olarak çeker. Döner: {map, complete} ya da null (alınamadı).

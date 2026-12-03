@@ -20,6 +20,9 @@ const mk = (i, extra) => Object.assign({ pk: String(1000 + i), username: "kullan
 const NF = parseInt(P.get("nf") || "300", 10);
 const FOLLOWING = Array.from({ length: 120 }, (_, i) => mk(i));
 const FOLLOWERS = [...FOLLOWING.slice(0, 50), ...Array.from({ length: NF }, (_, i) => mk(5000 + i, i % 9 === 0 ? { username: "xk" + (90000 + i) + "qz", full_name: "", has_anonymous_profile_picture: true } : {}))];
+// ?newfans=1: takipçi listesi tarandıktan sonra 10 kişi daha geri takip etmiş gibi (eski liste bayatlar)
+if (P.get("newfans") === "1") FOLLOWERS.unshift(...FOLLOWING.slice(60, 70));
+const FSET = new Set(FOLLOWERS.map((u) => u.pk)); // "seni takip ediyor mu" için gerçek durum
 const SERVED_FOLLOWERS = P.get("trunc") === "1" ? FOLLOWERS.slice(0, Math.floor(FOLLOWERS.length * 0.4)) : FOLLOWERS;
 const THREADS = Array.from({ length: 45 }, (_, i) => ({ thread_id: "t" + i, users: [{ pk: 1000 + i, username: "kullanici_" + i, profile_pic_url: "" }], last_activity_at: (Date.now() - i * 9 * 86400000) * 1000 }));
 const POSTS = Array.from({ length: 12 }, (_, i) => ({ pk: String(777000 + i), id: `${777000 + i}_42`, like_count: 40 }));
@@ -37,8 +40,9 @@ window.fetch = (url, opts) => {
   const page = (arr) => { const m = url.match(/max_id=(\d+)/); const off = m ? +m[1] : 0; return json({ users: arr.slice(off, off + 100), next_max_id: off + 100 < arr.length ? String(off + 100) : null }); };
   if (/friendships\/42\/following/.test(url)) return page(FOLLOWING);
   if (/friendships\/42\/followers/.test(url)) return page(SERVED_FOLLOWERS);
-  if (/show_many/.test(url)) { const ids = decodeURIComponent(opts.body).replace("user_ids=", "").split(","); const r = {}; ids.forEach((id) => r[id] = { followed_by: +id < 1050 }); return json({ friendship_statuses: r }); }
-  if (/users\/42\/info/.test(url)) return json({ user: { follower_count: FOLLOWERS.length, following_count: FOLLOWING.length } });
+  // ?noshow=1: Instagram (Aralık 2026) show_many'de followed_by vermiyor, show/{id} yok; ?nocount=1: users/{id}/info yok
+  if (/show_many/.test(url)) { const ids = decodeURIComponent(opts.body).replace("user_ids=", "").split(","); const r = {}; ids.forEach((id) => r[id] = P.get("noshow") ? { following: true, incoming_request: false } : { followed_by: FSET.has(id) }); return json({ friendship_statuses: r }); }
+  if (/users\/42\/info/.test(url)) return P.get("nocount") ? Promise.resolve(new Response("<html></html>", { status: 404 })) : json({ user: { follower_count: FOLLOWERS.length, following_count: FOLLOWING.length } });
   if (/users\/\d+\/info/.test(url)) return json({ user: { media_count: 0, follower_count: 3, following_count: 2000 } });
   if (/feed\/reels_media/.test(url)) return json({ reels: { "42": { items: STORIES.map((s) => ({ pk: Number(s.id.split("_")[0]), id: s.id, taken_at: s.taken, expiring_at: s.taken + 86400, media_type: s.video ? 2 : 1, image_versions2: { candidates: [] }, viewer_count: STORY_VIEWS[s.id.split("_")[0]].length })) } } });
   { const m = url.match(/media\/(\d+)\/list_reel_media_viewer/); if (m) {
@@ -71,6 +75,12 @@ window.fetch = (url, opts) => {
       if (un) GHOST_FOLLOWING.delete(id); else GHOST_FOLLOWING.add(id);
       return json({ data: { [un ? "xdt_destroy_friendship" : "xdt_create_friendship"]: { username: "u" + id, friendship_status: { following: !un, outgoing_request: false, followed_by: false, is_bestie: false }, id } } });
     }
+    if (name === "PolarisProfilePageContentQuery") {
+      if (P.get("noprofile")) return json({ errors: [{ message: "Unknown doc_id" }] });
+      const id = String(v.id), me = id === "42";
+      return json({ data: { user: { id, username: me ? "ben" : "u" + id, follower_count: me ? FOLLOWERS.length : 3, following_count: me ? FOLLOWING.length : 2,
+        friendship_status: me ? null : { following: GHOST_FOLLOWING.has(id), followed_by: FSET.has(id), outgoing_request: false } } } });
+    }
     if (name === "IGDMessageUnsendDialogOffMsysMutation") return json({ data: { direct_unsend_message: true } });
     if (name === "IGDInboxInfoDeleteThreadDialogOffMsysMutation") return json({ data: { ig_direct_hide_thread: { id: v.thread_fbid } } });
     if (/PaginationQuery$/.test(name)) { const off = parseInt(String(v.cursor || "c0").slice(1), 10); return json({ data: { fetch__SlideMailbox: { id: v.id, threads_by_system_folder_and_ig_inbox_folder: conn(off, Math.min(v.count || 5, 20)) } } }); }
@@ -84,7 +94,7 @@ window.fetch = (url, opts) => {
     if (m && !P.get("ghost")) { if (m[1] === "destroy") GHOST_FOLLOWING.delete(m[2]); else GHOST_FOLLOWING.add(m[2]); }
     return json({ status: "ok" });
   }
-  { const m = url.match(/friendships\/show\/(\d+)/); if (m) return json({ following: GHOST_FOLLOWING.has(m[1]), followed_by: +m[1] < 1050, outgoing_request: false }); }
+  { const m = url.match(/friendships\/show\/(\d+)/); if (m) return P.get("noshow") ? Promise.resolve(new Response("<html></html>", { status: 404 })) : json({ following: GHOST_FOLLOWING.has(m[1]), followed_by: FSET.has(m[1]), outgoing_request: false }); }
   if (/hide/.test(url)) return json({ status: "ok" });
   return json({}, 404);
 };

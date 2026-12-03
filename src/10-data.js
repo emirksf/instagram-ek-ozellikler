@@ -48,15 +48,28 @@
     return d.friendship_statuses;
   }
 
-  // Tek kişi için "beni takip ediyor mu" — kesin ama tek istek. show_many çalışmazsa kullanılır.
-  async function showSingle(id) {
-    try {
-      const res = await api(`https://www.instagram.com/api/v1/friendships/show/${id}/`);
-      if (!res.ok) return null;
-      const d = await res.json();
-      const fs = d.friendship_status || d;
-      return typeof fs.followed_by === "boolean" ? fs.followed_by : null;
-    } catch (e) { return null; }
+  // Tek kişi için "beni takip ediyor mu" — kesin ama tek istek (shared/15-gql.js → followsMe).
+  const showSingle = followsMe;
+
+  // Takipçi LİSTESİNDEN çıkan "geri takip etmeyenler"i tek tek doğrular: Instagram büyük takipçi listelerini
+  // sessizce kısalttığı için listede olmamak "takip etmiyor" demek değildir. Döner: doğrulanamayan sayısı.
+  async function verifyNonFollowers(onProgress) {
+    const ids = S.following.map((u) => String(u.pk)).filter((id) => !S.followerIds.has(id));
+    let idx = 0, done = 0, unknown = 0, blocked = false;
+    async function worker() {
+      while (idx < ids.length && !S.stopFlag && !blocked) {
+        const id = ids[idx++];
+        const fb = await followsMe(id);
+        if (fb === true) S.followerIds.add(id);
+        else if (fb === null) { unknown++; if (unknown >= 8 && unknown === done + 1) blocked = true; } // hiçbiri yanıt vermiyor
+        done++;
+        onProgress && onProgress(done, ids.length);
+        await sleep(rand(300, 700));
+        if (done % 60 === 0) await sleep(5000);
+      }
+    }
+    await Promise.all([worker(), worker(), worker()]);
+    return { checked: ids.length, unknown: unknown + (ids.length - done) };
   }
 
   // show/{id}'yi paralel (eşzamanlı) çalıştırır — 577 kişi ~1 dk. Döner: kullanılabilir veri geldi mi.
@@ -65,6 +78,7 @@
     let idx = 0, done = 0, usable = false;
     async function worker() {
       while (idx < ids.length && !S.stopFlag) {
+        if (!usable && done >= 8) return; // ilk 8 kişide hiç yanıt yoksa bu yol çalışmıyor — boşuna istek atma
         const id = ids[idx++];
         const fb = await showSingle(id);
         if (fb === true) { S.followerIds.add(String(id)); usable = true; }
@@ -85,17 +99,13 @@
   // Profildeki gerçek takipçi/takip sayıları (istatistik kartları ve grafik için, tek ucuz istek).
   async function fetchProfileCounts() {
     try {
-      const uid = getCookie("ds_user_id");
-      const res = await api(`https://www.instagram.com/api/v1/users/${uid}/info/`);
-      if (!res.ok) return;
-      const d = await res.json();
-      const u = d.user || (d.data && d.data.user);
-      if (u) {
-        if (typeof u.follower_count === "number") {
-          S.followerCount = u.follower_count; // igd_follower_count yalnızca izleyicinindir (bildirim tabanı)
-          if (lsGet("igd_series_on", "1") !== "0") seriesAdd(u.follower_count).catch(() => {});
+      const c = await fetchMyCounts();
+      if (c) {
+        if (typeof c.followers === "number") {
+          S.followerCount = c.followers; // igd_follower_count yalnızca izleyicinindir (bildirim tabanı)
+          if (lsGet("igd_series_on", "1") !== "0") seriesAdd(c.followers).catch(() => {});
         }
-        if (typeof u.following_count === "number") S.followingCount = u.following_count;
+        if (typeof c.following === "number") S.followingCount = c.following;
         render();
       }
     } catch (e) {}
@@ -120,8 +130,8 @@
     // Durdurulursa yarım veri (eksik geri-takip kümesi) kaydedilmesin: önceki sonuç geri yüklenir
     const prev = { following: S.following, followingIds: S.followingIds, followerIds: S.followerIds, scanned: S.scanned };
     startJob({ title: "Takip listesi taranıyor", src: "following" });
-    fetchProfileCounts(); // ateşle-unut
-    let summary = "";
+    const counts = fetchProfileCounts(); // takipçi listesinin tam olup olmadığını anlamak için gerekli
+    let summary = "", unverified = 0;
 
     try {
       setStatus("Takip ettiklerin çekiliyor...");
@@ -132,11 +142,12 @@
       S.followingIds = new Set(following.map((u) => String(u.pk)));
       S.scanned = true;
 
+      let viaList = false; // geri-takip takipçi listesinden mi çıkarıldı? (o zaman "etmeyenler" tek tek doğrulanır)
       if (S.followersFull && S.followers.length) {
-        // TAM takipçi listen var → geri-takip kesin biliniyor, ekstra analiz gerekmez.
-        // (Eksik/kısaltılmış liste burada KULLANILMAZ: seni takip edenleri yanlışlıkla "geri takip etmiyor" sayardı.)
+        // Takipçi listen var → önce ondan; listede olmayanlar aşağıda Instagram'a tek tek sorulur.
         S.followerIds = new Set(S.followers.map((u) => String(u.pk)));
-        setStatus("Mevcut tam takipçi listen kullanıldı (yeniden tarama yok).");
+        viaList = true;
+        setStatus("Mevcut takipçi listen kullanılıyor; geri takip etmeyenler doğrulanacak...");
       } else {
         S.followerIds = new Set();
         S.detecting = true;   // analiz bitene kadar liste "analiz ediliyor" gösterir
@@ -167,25 +178,32 @@
           if (await detectViaShow(ids, (d, n) => { setStatus(`Kontrol ediliyor: ${d}/${n}`); jobProgress(d, n); })) gotData = true;
         }
 
-        // Yöntem 3 — son çare: tüm takipçileri çek (yavaş ama kesin).
+        // Yöntem 3 — son çare: tüm takipçileri çek; listede olmayanlar aşağıda tek tek doğrulanır.
         if (!gotData && !S.stopFlag) {
           setStatus("Son çare: takipçi listesi taranıyor (uzun sürebilir)...");
           const followers = await fetchList("followers", (n, m) => setStatus(`Takipçiler: ${n} kişi ${m}`));
           if (!S.stopFlag) {
+            await counts;
             S.followers = followers;
             S.followersFull = isCompleteList(followers.length, S.followerCount);
             S.followersTrunc = !S.followersFull;
             S.followersScanTime = Date.now();
-            if (!S.followersFull) {
-              // Eksik listeyle geri-takip hesaplanırsa seni takip edenler "geri takip etmiyor" görünür → güvenli değil
-              Object.assign(S, prev);
-              throw new Error("Instagram geri takip bilgisini vermedi ve takipçi listesini de eksik verdi; geri takip etmeyenler güvenilir hesaplanamadı. Önceki sonuçlar korunuyor — biraz sonra yeniden dene.");
-            }
             S.followerIds = new Set(followers.map((u) => String(u.pk)));
+            viaList = true;
           }
         }
-        S.detecting = false;
       }
+      if (viaList && !S.stopFlag) {
+        S.detecting = true; render();
+        setStatus("Geri takip etmeyenler Instagram'dan tek tek doğrulanıyor...");
+        const v = await verifyNonFollowers((d, n) => { setStatus(`Geri takip etmeyenler doğrulanıyor: ${d}/${n}`); jobProgress(d, n); });
+        unverified = v.unknown;
+        if (!S.stopFlag && v.checked && v.unknown === v.checked) {
+          Object.assign(S, prev);
+          throw new Error("Instagram geri takip bilgisini şu an vermiyor; takipçi listesinde görünmeyenlerin durumu doğrulanamadı. Önceki sonuçlar korunuyor — biraz sonra yeniden dene.");
+        }
+      }
+      S.detecting = false;
       if (S.stopFlag) {
         Object.assign(S, prev);
         summary = "Tarama durduruldu — önceki sonuçlar korunuyor.";
@@ -193,7 +211,9 @@
         S.needRescan = false;
         S.followingScanTime = Date.now();
         S.cacheTime = Date.now(); await saveCache();
-        summary = `Takip listesi tarandı ✓ · ${fmtN(S.following.length)} kişi`;
+        summary = `Takip listesi tarandı ✓ · ${fmtN(S.following.length)} kişi` +
+          (unverified ? ` · ${unverified} kişinin geri takip durumu doğrulanamadı` : "");
+        if (unverified) toast(`${unverified} kişinin seni takip edip etmediği Instagram'dan doğrulanamadı; “Geri takip etmeyenler”de yanlışlıkla görünüyor olabilirler. Biraz sonra yeniden tarayabilirsin.`, true);
       }
     } catch (e) {
       summary = "Hata: " + e.message;

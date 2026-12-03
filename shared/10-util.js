@@ -55,6 +55,7 @@
   // belirgin altında kalan bir liste "tam" sayılmaz ve karşılaştırmalarda kullanılmaz.
   const COMPLETE_RATIO = 0.95;
   function isCompleteList(got, expected) {
-    if (!expected) return true; // sayı bilinmiyorsa doğal bitişe güven
+    // Sayı bilinmiyorsa tam sayılmaz: Instagram büyük listeleri sessizce kısaltıyor (11 bin takipçide ~yüzlerce eksik)
+    if (!expected) return false;
     return got >= Math.floor(expected * COMPLETE_RATIO);
   }
